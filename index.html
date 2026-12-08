@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knifty Harmonies</title>
+<style>
+  :root { --bg:#f6f3ee; --fg:#22201c; --dim:#7a746a; --line:#d9d3c8; --acc:#c2456b; --key:#fffdf9; --black:#2a2723; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#171614; --fg:#ece7de; --dim:#958e82; --line:#38352f; --acc:#ec7c9d; --key:#e9e4da; --black:#0d0c0b; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:28px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 2px; font-weight:600; }
+  p.sub { margin:0 0 22px; color:var(--dim); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:14px; }
+  button, label.btn { font:inherit; color:var(--fg); background:transparent; border:1px solid var(--line); border-radius:8px; padding:7px 14px; cursor:pointer; }
+  button:hover, label.btn:hover { border-color:var(--acc); }
+  button.on { background:var(--acc); border-color:var(--acc); color:#fff; }
+  input[type=file] { display:none; }
+  #status { color:var(--dim); margin-left:auto; font-variant-numeric:tabular-nums; }
+  #piano { position:relative; display:flex; height:150px; margin:6px 0 8px; user-select:none; touch-action:none; }
+  .w { flex:1; background:var(--key); border:1px solid var(--line); border-radius:0 0 6px 6px; margin-right:-1px; display:flex; align-items:flex-end; justify-content:center; padding-bottom:6px; color:#8d877c; font-size:11px; }
+  .b { position:absolute; top:0; height:60%; background:var(--black); border-radius:0 0 4px 4px; z-index:1; display:flex; align-items:flex-end; justify-content:center; padding-bottom:4px; color:#8d877c; font-size:10px; }
+  .w.held, .b.held { background:var(--acc); color:#fff; }
+  .hint { color:var(--dim); font-size:13px; margin:0 0 22px; }
+  .sliders { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px 24px; }
+  .sliders label { display:grid; grid-template-columns:1fr auto; font-size:13px; color:var(--dim); }
+  .sliders input { grid-column:1 / -1; width:100%; accent-color:var(--acc); }
+  .sliders output { color:var(--fg); font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Knifty Harmonies</h1>
+  <p class="sub">Sing one line. The notes you hold sing it back in your own voice.</p>
+
+  <div class="row">
+    <button id="mic">Microphone</button>
+    <label class="btn">Open a recording<input id="file" type="file" accept="audio/*"></label>
+    <button id="stop">Stop</button>
+    <span id="status">Pick a voice source to begin.</span>
+  </div>
+
+  <div id="piano"></div>
+  <div class="row">
+    <button id="latch">Hold notes</button>
+    <button id="clear">Clear</button>
+    <button id="down">Octave −</button>
+    <button id="up">Octave +</button>
+  </div>
+  <div class="row" id="songs"></div>
+  <p class="hint">Play with the letters on the keys, the mouse, or a MIDI keyboard. Z and X change octave. Use headphones with the microphone.</p>
+
+  <div class="row" id="modes">
+    <button data-mode="0">Harmonies</button>
+    <button data-mode="1">Vocoder</button>
+    <button data-mode="2">Both</button>
+  </div>
+  <div class="row" id="presets"></div>
+  <div class="row">
+    <button id="freeze">Freeze</button>
+    <button id="save">Save current as preset</button>
+  </div>
+
+  <div class="sliders">
+    <label>Harmonies <output></output><input id="harm" type="range" min="0" max="1.5" step="0.01" value="0.9"></label>
+    <label>Your own voice <output></output><input id="dry" type="range" min="0" max="1.5" step="0.01" value="0.6"></label>
+    <label>Formant (semitones) <output></output><input id="formant" type="range" min="-12" max="12" step="0.1" value="0"></label>
+    <label>Width <output></output><input id="width" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+    <label>Detune (cents) <output></output><input id="detune" type="range" min="0" max="25" step="0.5" value="7"></label>
+    <label>Reverb <output></output><input id="reverb" type="range" min="0" max="1" step="0.01" value="0.25"></label>
+    <label>Rough <output></output><input id="rough" type="range" min="0" max="1" step="0.01" value="0"></label>
+    <label>Scatter <output></output><input id="scatter" type="range" min="0" max="1" step="0.01" value="0"></label>
+    <label>Wobble <output></output><input id="wobble" type="range" min="0" max="1" step="0.01" value="0"></label>
+  </div>
+</main>
+
+<script>
+// ---------------------------------------------------------------------------
+// The engine. Everything in workletMain runs on the audio thread.
+// Harmonizer is plain per-sample code with no browser calls, so it can be
+// ported to C++ for a VST3 later without redesign.
+//
+// How it works: find the pitch of the voice, cut out one glottal pulse at a
+// time (a grain two periods long), and replay those grains at the rate of
+// each held note. The grain keeps the mouth shape; the rate sets the pitch.
+// ---------------------------------------------------------------------------
+function workletMain() {
+  const VOC_GAIN = 5;
+  class Harmonizer {
+    constructor(sr) {
+      this.sr = sr;
+      this.N = 1 << 15; this.mask = this.N - 1;
+      this.buf = new Float32Array(this.N);
+      this.w = 0;                       // samples written so far
+      this.period = sr / 220;           // voice period in samples
+      this.voiced = false;
+      this.mark = -1;                   // centre of the newest usable pulse
+      this.formant = 1; this.width = 0.6; this.detune = 7;
+      this.stack = [0];                 // semitone offsets sung for every held note
+      this.track = 0;                   // how much the mouth size follows the offset
+      this.rough = 0;                   // irregular pulse timing: growl, then whisper
+      this.scatter = 0;                 // copy older pulses at random: smear
+      this.wobble = 0;                  // slow mouth-size wobble per voice
+      this.freeze = false;              // stop listening, keep singing the last sound
+      this.voices = new Map();
+      this.grains = [];
+      // Channel vocoder: split the voice into bands, measure how loud each
+      // band is, and use those levels to shape a synth split the same way.
+      this.mode = 0;                    // 0 harmonies, 1 vocoder, 2 both
+      const NB = this.NB = 24;
+      this.mc = new Float64Array(NB * 3); this.cc = new Float64Array(NB * 3);
+      this.mz = new Float64Array(NB * 2); this.lz = new Float64Array(NB * 2); this.rz = new Float64Array(NB * 2);
+      this.env = new Float64Array(NB);
+      this.setBands(this.mc, 1); this.carFormant = 0;
+      this.vAtt = 1 - Math.exp(-1 / (0.002 * sr));
+      this.vRel = 1 - Math.exp(-1 / (0.02 * sr));
+      this.win = new Float32Array(1025);
+      for (let i = 0; i <= 1024; i++) this.win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / 1024);
+      // pitch detector (YIN on a decimated copy)
+      this.D = Math.max(1, Math.round(sr / 12000));
+      const dsr = sr / this.D;
+      this.W = 512;
+      this.tauMin = Math.floor(dsr / 1000);
+      this.tauMax = Math.ceil(dsr / 70);
+      this.dx = new Float32Array(this.W + this.tauMax + 1);
+      this.dd = new Float32Array(this.tauMax + 1);
+      this.hop = 512; this.sinceDetect = 0;
+      this.attack = 1 - Math.exp(-1 / (0.015 * sr));
+      this.release = 1 - Math.exp(-1 / (0.12 * sr));
+    }
+
+    setBands(c, shift) {
+      for (let b = 0; b < this.NB; b++) {
+        const f = Math.min(0.45 * this.sr, 90 * Math.pow(100, b / (this.NB - 1)) * shift);
+        const w = 2 * Math.PI * f / this.sr, alpha = Math.sin(w) / 12, a0 = 1 + alpha;
+        c[b * 3] = alpha / a0; c[b * 3 + 1] = -2 * Math.cos(w) / a0; c[b * 3 + 2] = (1 - alpha) / a0;
+      }
+    }
+
+    noteOn(root) {
+      for (let k = 0; k < this.stack.length; k++) for (let sub = 0; sub < 2; sub++) {
+        const key = root * 64 + k * 2 + sub;
+        let v = this.voices.get(key);
+        if (!v) {
+          v = { root, off: this.stack[k], note: root + this.stack[k], sub, env: 0,
+                count: Math.random() * this.sr / 200, ph: Math.random(),
+                lfo: Math.random() * 6.283, lfoHz: 3 + Math.random() * 4 };
+          this.voices.set(key, v);
+        }
+        v.target = 1;
+      }
+    }
+    noteOff(root) { for (const v of this.voices.values()) if (v.root === root) v.target = 0; }
+    allOff() { for (const v of this.voices.values()) v.target = 0; }
+
+    detect() {
+      const D = this.D, W = this.W, TM = this.tauMax, M = W + TM, x = this.dx, d = this.dd;
+      const start = this.w - M * D;
+      let e = 0;
+      for (let k = 0; k < M; k++) {
+        let s = 0; const p = start + k * D;
+        for (let j = 0; j < D; j++) s += this.buf[(p + j) & this.mask];
+        x[k] = s / D; e += x[k] * x[k];
+      }
+      if (e / M < 1e-7) { this.voiced = false; return; }
+      let cum = 0; d[0] = 1;
+      for (let tau = 1; tau <= TM; tau++) {
+        let s = 0;
+        for (let j = 0; j < W; j++) { const q = x[j] - x[j + tau]; s += q * q; }
+        cum += s;
+        d[tau] = cum > 0 ? s * tau / cum : 1;
+      }
+      let tau = -1;
+      for (let t = this.tauMin; t < TM; t++) {
+        if (d[t] < 0.15) { while (t + 1 < TM && d[t + 1] < d[t]) t++; tau = t; break; }
+      }
+      if (tau < 0) {
+        let m = this.tauMin;
+        for (let t = this.tauMin; t < TM; t++) if (d[t] < d[m]) m = t;
+        if (d[m] > 0.35) { this.voiced = false; return; }
+        tau = m;
+      }
+      let off = 0;
+      if (tau > 1 && tau < TM) {
+        const a = d[tau - 1], b = d[tau], c = d[tau + 1], den = a - 2 * b + c;
+        if (den > 1e-12) off = Math.max(-1, Math.min(1, 0.5 * (a - c) / den));
+      }
+      this.period = (tau + off) * D;
+      this.voiced = true;
+    }
+
+    // Choose the pulse that new grains will copy. It must sit one period
+    // behind the write head so the whole grain is already recorded.
+    findMark() {
+      const T = this.period, w = this.w, buf = this.buf, mask = this.mask;
+      if (!this.voiced) { this.mark = w - T - Math.random() * T; this.locked = false; return; }
+      let lo, hi;
+      if (this.locked) {
+        // stay on the same pulse train: step forward by whole periods
+        const base = w - 2.2 * T;
+        const c = this.mark + Math.ceil((base - this.mark) / T) * T;
+        lo = Math.floor(c - 0.2 * T); hi = Math.ceil(c + 0.2 * T);
+      } else {
+        lo = Math.floor(w - 2 * T); hi = Math.floor(w - T);
+      }
+      const top = Math.floor(w - T);
+      if (hi > top) hi = top;
+      let best = lo, bv = -Infinity;
+      for (let p = lo; p <= hi; p++) { const v = buf[p & mask]; if (v > bv) { bv = v; best = p; } }
+      this.mark = best; this.locked = true;
+    }
+
+    spawn(v, Tt) {
+      if (this.grains.length >= 400) return;
+      const T = this.period;
+      let r = this.formant;
+      if (this.track) r *= Math.pow(2, this.track * v.off / 24);
+      if (this.wobble) {
+        v.lfo += 6.283 * v.lfoHz * Tt / this.sr;
+        r *= Math.pow(2, this.wobble * 0.4 * Math.sin(v.lfo));
+      }
+      let c = this.mark;
+      if (this.scatter) c -= Math.floor(Math.random() * this.scatter * 9) * T;
+      const pan = (v.sub ? 1 : -1) * this.width;
+      const a = v.env * Math.sqrt(Math.max(0.25, Math.min(4, r * Tt / T))) * 0.7 / Math.sqrt(this.stack.length);
+      this.grains.push({
+        pos: c - T, step: r, ph: 0, dph: r / (2 * T),
+        gl: a * Math.sqrt(0.5 * (1 - pan)), gr: a * Math.sqrt(0.5 * (1 + pan))
+      });
+    }
+
+    process(inp, L, R, n) {
+      const buf = this.buf, mask = this.mask, win = this.win, grains = this.grains;
+      const live = !this.freeze;
+      const harmOn = this.mode !== 1, vocOn = this.mode >= 1;
+      if (vocOn) {
+        if (this.carFormant !== this.formant) { this.carFormant = this.formant; this.setBands(this.cc, this.formant); }
+        const g = 0.5 / Math.sqrt(this.stack.length);
+        for (const v of this.voices.values()) {
+          const side = v.sub ? 1 : -1, pan = side * this.width;
+          v.inc = 440 * Math.pow(2, (v.note - 69 + side * this.detune / 100) / 12) / this.sr;
+          v.cl = g * Math.sqrt(0.5 * (1 - pan)); v.cr = g * Math.sqrt(0.5 * (1 + pan));
+        }
+      }
+      const NB = this.NB, mc = this.mc, cc = this.cc, mz = this.mz, lz = this.lz, rz = this.rz, env = this.env;
+      if (live) this.findMark();
+      for (let i = 0; i < n; i++) {
+        if (live) {
+          buf[this.w & mask] = inp ? inp[i] : 0;
+          this.w++;
+          if (++this.sinceDetect >= this.hop) { this.sinceDetect = 0; this.detect(); }
+        }
+
+        let carL = 0, carR = 0, envSum = 0;
+        for (const [key, v] of this.voices) {
+          v.env += (v.target - v.env) * (v.target > v.env ? this.attack : this.release);
+          if (v.target === 0 && v.env < 1e-4) { this.voices.delete(key); continue; }
+          if (vocOn) {
+            const dt = v.inc; let t = v.ph + dt; if (t >= 1) t -= 1; v.ph = t;
+            let saw = 2 * t - 1;
+            if (t < dt) { const x = t / dt; saw -= x + x - x * x - 1; }
+            else if (t > 1 - dt) { const x = (t - 1) / dt; saw -= x * x + x + x + 1; }
+            saw *= v.env; carL += saw * v.cl; carR += saw * v.cr; envSum += v.env;
+          }
+          if (harmOn && --v.count <= 0) {
+            const cents = (v.sub ? 1 : -1) * this.detune;
+            const f = 440 * Math.pow(2, (v.note - 69 + cents / 100) / 12);
+            const Tt = this.sr / f;
+            this.spawn(v, Tt);
+            v.count += Tt * (1 + (Math.random() - 0.5) * (0.006 + this.rough));
+          }
+        }
+
+        let l = 0, r = 0;
+        for (let g = grains.length - 1; g >= 0; g--) {
+          const G = grains[g];
+          const ip = Math.floor(G.pos), fr = G.pos - ip;
+          const s0 = buf[ip & mask], s1 = buf[(ip + 1) & mask];
+          const wp = G.ph * 1024, wi = wp | 0;
+          const wv = win[wi] + (win[wi + 1] - win[wi]) * (wp - wi);
+          const s = (s0 + (s1 - s0) * fr) * wv;
+          l += s * G.gl; r += s * G.gr;
+          G.pos += G.step; G.ph += G.dph;
+          if (G.ph >= 1) { grains[g] = grains[grains.length - 1]; grains.pop(); }
+        }
+        if (vocOn) {
+          // breath for consonants: noise in the synth when the voice has no pitch
+          const nz = (Math.random() * 2 - 1) * (this.voiced ? 0.02 : 0.35) * Math.min(1, envSum);
+          carL += nz; carR += nz;
+          const x = buf[(this.w - 1) & mask];
+          let vl = 0, vr = 0;
+          for (let b = 0, k = 0, z = 0; b < NB; b++, k += 3, z += 2) {
+            if (live) {
+              const b0 = mc[k], y = b0 * x + mz[z];
+              mz[z] = -mc[k + 1] * y + mz[z + 1]; mz[z + 1] = -b0 * x - mc[k + 2] * y;
+              const a = y < 0 ? -y : y;
+              env[b] += (a - env[b]) * (a > env[b] ? this.vAtt : this.vRel);
+            }
+            const c0 = cc[k], c1 = cc[k + 1], c2 = cc[k + 2];
+            const yl = c0 * carL + lz[z]; lz[z] = -c1 * yl + lz[z + 1]; lz[z + 1] = -c0 * carL - c2 * yl;
+            const yr = c0 * carR + rz[z]; rz[z] = -c1 * yr + rz[z + 1]; rz[z + 1] = -c0 * carR - c2 * yr;
+            vl += yl * env[b]; vr += yr * env[b];
+          }
+          l += vl * VOC_GAIN; r += vr * VOC_GAIN;
+        }
+        L[i] = l; R[i] = r;
+      }
+    }
+  }
+
+  if (typeof registerProcessor !== 'undefined') {
+    registerProcessor('harmonizer', class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.h = new Harmonizer(sampleRate);
+        this.scratch = new Float32Array(128);
+        this.tick = 0;
+        this.port.onmessage = (e) => {
+          const m = e.data;
+          if (m.on !== undefined) this.h.noteOn(m.on);
+          else if (m.off !== undefined) this.h.noteOff(m.off);
+          else if (m.clear) this.h.allOff();
+          else if (m.param) this.h[m.param] = m.value;
+        };
+      }
+      process(inputs, outputs) {
+        const out = outputs[0], n = out[0].length;
+        if (this.scratch.length < n) this.scratch = new Float32Array(n);
+        this.h.process(inputs[0][0], out[0], out[1] || this.scratch, n);
+        if ((this.tick += n) >= 2400) {
+          this.tick = 0;
+          this.port.postMessage({ hz: this.h.voiced ? sampleRate / this.h.period : 0 });
+        }
+        return true;
+      }
+    });
+  }
+  return Harmonizer;
+}
+</script>
+
+<script>
+// ---------------------------------------------------------------------------
+// The page: voice sources, keys, sliders.
+// ---------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const NAMES = ['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
+const noteName = (m) => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+
+let ctx, node, dryGain, harmGain, revGain, source, micStream;
+let base = 48;                 // lowest key shown
+const held = new Set();
+let latch = false;
+
+async function ensureAudio() {
+  if (ctx) { await ctx.resume(); return; }
+  const c = new AudioContext({ latencyHint: 'interactive' });
+  try {
+    const url = 'data:text/javascript;charset=utf-8,' + encodeURIComponent('(' + workletMain.toString() + ')()');
+    await c.audioWorklet.addModule(url);
+    node = new AudioWorkletNode(c, 'harmonizer', {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+      channelCount: 1, channelCountMode: 'explicit'
+    });
+  } catch (err) { c.close(); throw new Error('engine did not start (' + err.message + ')'); }
+  ctx = c;
+  node.port.onmessage = (e) => { sungHz = e.data.hz; showStatus(); };
+
+  const master = ctx.createDynamicsCompressor();
+  master.threshold.value = -8; master.ratio.value = 12; master.attack.value = 0.003; master.release.value = 0.15;
+  master.connect(ctx.destination);
+  dryGain = ctx.createGain(); harmGain = ctx.createGain(); revGain = ctx.createGain();
+  const rev = ctx.createConvolver(); rev.buffer = makeImpulse(2.4);
+  node.connect(harmGain); harmGain.connect(master);
+  harmGain.connect(rev); rev.connect(revGain); revGain.connect(master);
+  dryGain.connect(master);
+
+  for (const el of document.querySelectorAll('.sliders input')) applySlider(el);
+  sendExtras();
+}
+
+function makeImpulse(seconds) {
+  const len = Math.floor(ctx.sampleRate * seconds), b = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = b.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3) * 0.5;
+  }
+  return b;
+}
+
+function dropSource() {
+  if (source) { try { source.stop && source.stop(); } catch {} source.disconnect(); source = null; }
+  if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+}
+function useSource(s) { source = s; s.connect(node); s.connect(dryGain); }
+
+let sourceLabel = '', sungHz = 0;
+function showStatus() {
+  if (!sourceLabel) return;
+  const sung = sungHz ? noteName(Math.round(69 + 12 * Math.log2(sungHz / 440))) : '–';
+  $('status').textContent = sourceLabel + ' · voice: ' + sung;
+}
+
+$('mic').onclick = async () => {
+  try {
+    await ensureAudio(); dropSource();
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    setSlider('dry', 0);       // hearing yourself late is distracting
+    useSource(ctx.createMediaStreamSource(micStream));
+    sourceLabel = 'Microphone'; showStatus();
+  } catch (err) { $('status').textContent = 'Microphone failed: ' + err.message; }
+};
+
+$('file').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    await ensureAudio(); dropSource();
+    $('status').textContent = 'Loading…';
+    const audio = await ctx.decodeAudioData(await f.arrayBuffer());
+    const s = ctx.createBufferSource(); s.buffer = audio; s.loop = true; s.start();
+    useSource(s);
+    sourceLabel = f.name; showStatus();
+  } catch (err) { $('status').textContent = 'Could not open that file: ' + err.message; }
+  e.target.value = '';
+};
+
+$('stop').onclick = () => { dropSource(); sourceLabel = ''; $('status').textContent = 'Stopped.'; };
+
+// --- notes ---
+function noteOn(n) {
+  if (latch && held.has(n)) { reallyOff(n); return; }
+  if (held.has(n)) return;
+  held.add(n); if (node) node.port.postMessage({ on: n }); paint();
+}
+function noteOff(n) { if (!latch) reallyOff(n); }
+function reallyOff(n) { held.delete(n); if (node) node.port.postMessage({ off: n }); paint(); }
+function clearAll() { held.clear(); if (node) node.port.postMessage({ clear: true }); paint(); }
+
+// --- piano ---
+const KEYS = "awsedftgyhujkolp;";
+function buildPiano() {
+  const piano = $('piano'); piano.innerHTML = '';
+  const whites = [];
+  for (let n = base; n < base + 29; n++) if (![1,3,6,8,10].includes(n % 12)) whites.push(n);
+  const ww = 100 / whites.length;
+  for (let n = base; n < base + 29; n++) {
+    const black = [1,3,6,8,10].includes(n % 12);
+    const el = document.createElement('div');
+    el.className = black ? 'b' : 'w'; el.dataset.note = n;
+    const k = KEYS[n - base - 12];
+    el.textContent = k ? k.toUpperCase() : (n % 12 === 0 ? noteName(n) : '');
+    if (black) {
+      const left = whites.filter((x) => x < n).length;
+      el.style.left = (left * ww - ww * 0.3) + '%'; el.style.width = (ww * 0.6) + '%';
+    }
+    el.onpointerdown = (e) => { e.preventDefault(); el.setPointerCapture(e.pointerId); noteOn(n); };
+    el.onpointerup = el.onpointercancel = () => noteOff(n);
+    piano.appendChild(el);
+  }
+  paint();
+}
+function paint() {
+  for (const el of $('piano').children) el.classList.toggle('held', held.has(+el.dataset.note));
+}
+function shift(d) {
+  const nb = base + d; if (nb < 24 || nb > 72) return;
+  clearAll(); base = nb; buildPiano();
+}
+
+const down = new Map();
+addEventListener('keydown', (e) => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === 'z') return shift(-12);
+  if (k === 'x') return shift(12);
+  const i = KEYS.indexOf(k); if (i < 0 || down.has(k)) return;
+  const n = base + 12 + i; down.set(k, n); noteOn(n);
+});
+addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if (down.has(k)) { noteOff(down.get(k)); down.delete(k); }
+});
+
+$('latch').onclick = () => { latch = !latch; $('latch').classList.toggle('on', latch); if (!latch) clearAll(); };
+$('clear').onclick = clearAll;
+$('down').onclick = () => shift(-12);
+$('up').onclick = () => shift(12);
+
+// --- MIDI ---
+if (navigator.requestMIDIAccess) {
+  navigator.requestMIDIAccess().then((midi) => {
+    const hook = () => { for (const input of midi.inputs.values()) input.onmidimessage = onMidi; };
+    hook(); midi.onstatechange = hook;
+  }).catch(() => {});
+}
+function onMidi(e) {
+  const [st, n, vel] = e.data, cmd = st & 0xf0;
+  if (cmd === 0x90 && vel > 0) noteOn(n);
+  else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) noteOff(n);
+}
+
+// --- sliders ---
+function applySlider(el) {
+  const v = +el.value;
+  el.parentElement.querySelector('output').textContent = v.toFixed(el.step < 0.1 ? 2 : 1);
+  if (!ctx) return;
+  if (el.id === 'harm') harmGain.gain.value = v;
+  else if (el.id === 'dry') dryGain.gain.value = v;
+  else if (el.id === 'reverb') revGain.gain.value = v;
+  else if (el.id === 'formant') node.port.postMessage({ param: 'formant', value: Math.pow(2, v / 12) });
+  else node.port.postMessage({ param: el.id, value: v });
+}
+function setSlider(id, v) { $(id).value = v; applySlider($(id)); }
+for (const el of document.querySelectorAll('.sliders input')) { el.oninput = () => applySlider(el); applySlider(el); }
+
+// --- presets ---
+// stack: copies of every held note, in semitones. track: mouth size follows the copy.
+const PRESETS = {
+  'First take':  { harm:0.9, dry:0.6, formant:0,  width:0.6, detune:7,  reverb:0.25, rough:0,    scatter:0,    wobble:0,   stack:[0],        track:0 },
+  'Cathedral':   { harm:1.0, dry:0.3, formant:0,  width:1,   detune:12, reverb:0.85, rough:0,    scatter:0.15, wobble:0,   stack:[-12,0,12], track:0.3 },
+  'Giants and children': { harm:1.0, dry:0.4, formant:0, width:0.8, detune:9, reverb:0.3, rough:0.02, scatter:0, wobble:0.1, stack:[-12,12], track:1 },
+  'Alien swarm': { harm:0.9, dry:0,   formant:7,  width:1,   detune:25, reverb:0.4,  rough:0.06, scatter:0.3,  wobble:1,   stack:[0,12,19],  track:0 },
+  'Monster':     { harm:1.1, dry:0,   formant:-8, width:0.4, detune:14, reverb:0.2,  rough:0.25, scatter:0,    wobble:0.2, stack:[-24,-12],  track:0 },
+  'Robot':       { mode:1, harm:1.0, dry:0, formant:0,  width:0,   detune:0,  reverb:0.05, rough:0, scatter:0, wobble:0, stack:[0],       track:0 },
+  'Robot choir': { mode:1, harm:1.0, dry:0, formant:0,  width:1,   detune:14, reverb:0.6,  rough:0, scatter:0, wobble:0, stack:[-12,0,12], track:0 },
+  'Both worlds': { mode:2, harm:0.9, dry:0.3, formant:0, width:0.8, detune:9, reverb:0.4,  rough:0, scatter:0, wobble:0, stack:[0,12],    track:0 },
+  'Whisper cloud': { harm:1.2, dry:0, formant:2,  width:1,   detune:20, reverb:0.8,  rough:1,    scatter:1,    wobble:0.3, stack:[0,12],     track:0 }
+};
+let mode = 0, stack = [0], track = 0, frozen = false, current = 'First take';
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('knifty-presets') || '{}'); } catch {}
+
+function sendExtras() {
+  if (!node) return;
+  node.port.postMessage({ clear: true });
+  node.port.postMessage({ param: 'mode', value: mode });
+  node.port.postMessage({ param: 'stack', value: stack });
+  node.port.postMessage({ param: 'track', value: track });
+  node.port.postMessage({ param: 'freeze', value: frozen });
+  for (const n of held) node.port.postMessage({ on: n });
+}
+function applyPreset(name) {
+  const p = PRESETS[name] || saved[name]; if (!p) return;
+  current = name; stack = p.stack; track = p.track; setMode(p.mode || 0);
+  for (const el of document.querySelectorAll('.sliders input')) if (p[el.id] !== undefined) setSlider(el.id, p[el.id]);
+  sendExtras(); buildPresets();
+}
+function buildPresets() {
+  const box = $('presets'); box.innerHTML = '';
+  for (const name of [...Object.keys(PRESETS), ...Object.keys(saved)]) {
+    const b = document.createElement('button');
+    b.textContent = name; b.classList.toggle('on', name === current);
+    b.onclick = () => applyPreset(name);
+    box.appendChild(b);
+  }
+}
+$('save').onclick = () => {
+  const name = (prompt('Name for this preset:') || '').trim();
+  if (!name || PRESETS[name]) return;
+  const p = { mode, stack, track };
+  for (const el of document.querySelectorAll('.sliders input')) p[el.id] = +el.value;
+  saved[name] = p; current = name;
+  try { localStorage.setItem('knifty-presets', JSON.stringify(saved)); } catch {}
+  buildPresets();
+};
+$('freeze').onclick = () => {
+  frozen = !frozen; $('freeze').classList.toggle('on', frozen);
+  if (node) node.port.postMessage({ param: 'freeze', value: frozen });
+};
+function setMode(m) {
+  mode = m;
+  for (const b of $('modes').children) b.classList.toggle('on', +b.dataset.mode === mode);
+  if (node) node.port.postMessage({ param: 'mode', value: mode });
+}
+for (const b of $('modes').children) b.onclick = () => setMode(+b.dataset.mode);
+setMode(0);
+buildPresets();
+
+// --- progressions that play themselves ---
+// Each chord: [notes, beats]. Notes are MIDI numbers (60 = middle C).
+const SONGS = {
+  'III lift': { bpm: 96, chords: [            // C  E  Am  F
+    [[48,55,60,64],4], [[52,56,59,64],4], [[45,57,60,64],4], [[53,57,60,65],4]] },
+  'Sharp-four climb': { bpm: 100, chords: [   // F  F#dim7  C/G  A7  Dm  G7  C
+    [[53,57,60,65],2], [[54,57,60,63],2], [[55,60,64,67],2], [[57,61,64,67],2],
+    [[50,57,62,65],2], [[55,59,62,65],2], [[48,55,60,64],4]] },
+  'Four five three six': { bpm: 92, chords: [ // Fmaj7  G  Em7  Am7
+    [[53,57,60,64],4], [[55,59,62,67],4], [[52,59,62,67],4], [[57,60,64,67],4]] },
+  'Minor turn': { bpm: 104, chords: [         // Am7  D7  Gmaj7  Cmaj7  F#m7b5  B7  Em
+    [[57,60,64,67],4], [[50,57,60,66],4], [[55,59,62,66],4], [[48,55,59,64],4],
+    [[54,57,60,64],4], [[47,54,57,63],4], [[52,55,59,64],8]] }
+};
+let songTimer = 0, songName = '';
+function setChord(notes) {
+  for (const n of [...held]) if (!notes.includes(n)) reallyOff(n);
+  for (const n of notes) if (!held.has(n)) { held.add(n); if (node) node.port.postMessage({ on: n }); }
+  paint();
+}
+function stopSong() { clearTimeout(songTimer); songName = ''; clearAll(); buildSongs(); }
+function playSong(name) {
+  clearTimeout(songTimer); songName = name; buildSongs();
+  const s = SONGS[name]; let i = 0;
+  const step = () => {
+    const [notes, beats] = s.chords[i]; i = (i + 1) % s.chords.length;
+    setChord(notes);
+    songTimer = setTimeout(step, beats * 60000 / s.bpm);
+  };
+  step();
+}
+function buildSongs() {
+  const box = $('songs'); box.innerHTML = '';
+  for (const name of Object.keys(SONGS)) {
+    const b = document.createElement('button');
+    b.textContent = (name === songName ? '■ ' : '▶ ') + name; b.classList.toggle('on', name === songName);
+    b.onclick = () => (name === songName ? stopSong() : playSong(name));
+    box.appendChild(b);
+  }
+}
+buildSongs();
+
+buildPiano();
+if (location.hash === '#selftest') ensureAudio().then(() => { document.title = 'SELFTEST ok ' + ctx.state; console.log(document.title); }, (e) => { document.title = 'SELFTEST fail ' + e.message; console.log(document.title); });
+</script>
+</body>
+</html>
