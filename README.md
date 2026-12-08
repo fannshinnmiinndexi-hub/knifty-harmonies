@@ -43,7 +43,7 @@ Download `KniftyHarmonies-v1.2.0-win64.zip` from [the latest release](https://gi
 2. Make a MIDI track and set its output to Knifty Harmonies.
 3. Play or record chords on the MIDI track. The held notes sing the voice.
 
-To hear it at once, use `examples/`: the voice on the audio track, `harmonies-example.mid` on the MIDI track. The plugin's window is the page itself, and its sound differs from the page's by less than the signal level minus 110 dB. Building it and how it differs from the page: [`vst3/README.md`](vst3/README.md).
+To hear it at once, use `examples/`: the voice on the audio track, `harmonies-example.mid` on the MIDI track. The plugin's window is the page itself, and the difference from the page's sound is more than 110 dB below the signal. Building it and how it differs from the page: [`vst3/README.md`](vst3/README.md).
 
 ## Files
 
