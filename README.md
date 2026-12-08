@@ -9,7 +9,7 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-7a7870?style=flat-square"></a>
 </p>
 
-Sing one line. The notes you hold sing it back in your own voice. A harmonizer and vocoder for the browser and for Cubase, on one engine. Sister of [Knifty Guitar](https://github.com/fannshinnmiinndexi-hub/knifty-guitar).
+Sing one line. The notes you hold sing it back in your own voice. A harmonizer and vocoder for the browser and for Cubase, on one engine. Sister of [Knifty Guitar](https://github.com/fannshinnmiinndexi-hub/knifty-guitar) and [Knifty Drums](https://github.com/fannshinnmiinndexi-hub/knifty-drums).
 
 <img alt="The page: the piano holding A, C, E and A, the four songs, the Harmonies, Vocoder and Both modes, the nine presets with First take chosen, and the sliders" src="docs/images/page.png" width="640">
 
