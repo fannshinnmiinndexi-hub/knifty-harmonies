@@ -1,5 +1,7 @@
 # Knifty Harmonies
 
+English | [中文](README.zh.md)
+
 <p>
   <a href="https://github.com/fannshinnmiinndexi-hub/knifty-harmonies/releases/latest"><img alt="Version 1.2.0" src="https://img.shields.io/badge/version-1.2.0-d97757?style=flat-square"></a>
   <img alt="VST3, Windows x64" src="https://img.shields.io/badge/VST3-Windows%20x64-3b82c4?style=flat-square">
